@@ -14,7 +14,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      # GitHub can start scheduled runs hours late. A late ping anchors the
+      # 5-hour window at a bad time, which is worse than no ping at all.
+      - name: Skip if scheduled run started too late
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          CRON: ${{ github.event.schedule }}
+          MAX_DELAY_MINUTES: 30
+        run: |
+          read -r cron_min cron_hour _ <<< "$CRON"
+          if ! [[ "$cron_min" =~ ^[0-9]+$ && "$cron_hour" =~ ^[0-9]+$ ]]; then
+            echo "Cron '$CRON' has no fixed minute and hour; skipping the lateness check."
+            exit 0
+          fi
+          slot=$(printf '%02d:%02d' "$cron_hour" "$cron_min")
+          now=$(date -u +%s)
+          target=$(date -u -d "today $slot" +%s)
+          if [ "$target" -gt "$now" ]; then
+            target=$(date -u -d "yesterday $slot" +%s)
+          fi
+          delay=$(( (now - target) / 60 ))
+          echo "Scheduled for $slot UTC, started $delay min late (limit $MAX_DELAY_MINUTES)."
+          if [ "$delay" -gt "$MAX_DELAY_MINUTES" ]; then
+            echo "::warning::Run started $delay min after $slot UTC; skipping the ping so it does not anchor the window at the wrong time."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate configuration
+        if: steps.guard.outputs.skip != 'true'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_OAUTH_TOKEN }}
         run: |
@@ -25,9 +53,11 @@ jobs:
           fi
 
       - name: Install Claude Code
+        if: steps.guard.outputs.skip != 'true'
         run: npm install -g @anthropic-ai/claude-code
 
       - name: Ping Claude to anchor 5-hour window
+        if: steps.guard.outputs.skip != 'true'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_OAUTH_TOKEN }}
         run: |
